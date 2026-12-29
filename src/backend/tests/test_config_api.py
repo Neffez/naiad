@@ -155,3 +155,13 @@ def test_update_rejects_invalid_cron(
     target[path[-1]] = value
     with pytest.raises(ValueError, match="invalid cron"):
         build_validated_config(body, minimal_config)
+
+
+def test_import_with_empty_or_malformed_sections(minimal_config: AppConfig) -> None:
+    """An empty YAML section parses as null — that must not surface as a 500."""
+    data = minimal_config.model_dump()
+    data["mqtt"] = None
+    assert build_validated_config(data, minimal_config).mqtt.enabled is False
+    data["mqtt"] = ["nope"]
+    with pytest.raises(ValueError, match="mqtt must be a mapping"):
+        build_validated_config(data, minimal_config)

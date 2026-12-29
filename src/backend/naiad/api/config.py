@@ -99,6 +99,13 @@ def build_validated_config(data: dict[str, Any], current: AppConfig) -> AppConfi
     request would lock everyone out (see the password guard below).
     """
     data = dict(data)
+    # An empty YAML section ("ha:") parses as null; anything else that is not a
+    # mapping is a malformed document and must be a 422, not a TypeError.
+    for section in ("ha", "auth", "mqtt"):
+        if data.get(section) is None:
+            data.pop(section, None)
+        elif not isinstance(data[section], dict):
+            raise ValueError(f"{section} must be a mapping")
     # Tolerate a naive GET→edit→PUT round-trip: drop response-only fields that
     # AppConfig (extra="forbid") would otherwise reject.
     data.pop("restart_required", None)

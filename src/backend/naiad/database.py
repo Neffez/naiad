@@ -82,7 +82,8 @@ def _add_missing_columns(engine: Engine) -> None:
     additions: dict[str, dict[str, str]] = {
         # table: {column: SQL type}
         "plans": {"zone_id": "VARCHAR"},
-        "active_run": {"switch": "VARCHAR"},
+        "active_run": {"switch": "VARCHAR", "explicit_duration": "BOOLEAN"},
+        "resume_snapshot": {"explicit_duration_min": "FLOAT"},
         "factor_overrides": {
             "manual_mode": "BOOLEAN",
             "manual_pct": "INTEGER",

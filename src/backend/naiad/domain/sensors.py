@@ -35,7 +35,12 @@ def read_sensor_snapshot(
             return None
         return parsed
 
+    # An empty entity id means "not configured": that is a deliberate choice, not a
+    # fault, so it is never reported as unavailable.
+
     def _float(entity_id: str, default: float = 0.0) -> float:
+        if not entity_id:
+            return default
         parsed = _parse_float(entity_id)
         if parsed is None:
             unavailable.append(entity_id)
@@ -43,13 +48,17 @@ def read_sensor_snapshot(
         return parsed
 
     def _float_or_none(entity_id: str) -> float | None:
+        if not entity_id:
+            return None
         parsed = _parse_float(entity_id)
         if parsed is None:
             unavailable.append(entity_id)
             return None
         return parsed
 
-    def _bool(entity_id: str, *, safe_default: bool = False) -> bool:
+    def _bool(entity_id: str, *, safe_default: bool = False, unset: bool = False) -> bool:
+        if not entity_id:
+            return unset
         val = ha.get_state_value(entity_id)
         if val is None or val in ("unavailable", "unknown"):
             unavailable.append(entity_id)
@@ -96,7 +105,9 @@ def read_sensor_snapshot(
         cistern_level=(
             _float_or_none(config.cistern.level_entity) if config.cistern.level_entity else None
         ),
-        season_on=_bool(sensors.season, safe_default=False),
+        # The season sensor is optional: without one there is no winter pause. A
+        # configured but unreadable sensor still blocks (fail safe).
+        season_on=_bool(sensors.season, safe_default=False, unset=True),
         wind_on=_bool(sensors.wind, safe_default=False),
         precipitation_prob_today=_peak(sensors.precipitation_prob_today, prob_today),
         precipitation_prob_tomorrow=prob_tomorrow,

@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -430,3 +431,51 @@ async def test_config_change_redials_owned_client(minimal_config: AppConfig, eng
         await asyncio.sleep(0)
     assert started == ["broker-b"]
     assert ("naiad/status", "offline", True) in fake.messages
+
+
+async def test_retained_commands_are_ignored(minimal_config: AppConfig, engine) -> None:
+    """The broker replays retained messages on every reconnect — a retained start
+    press must not water again each time."""
+    publisher = StatsPublisher(minimal_config, lambda: Session(engine), client=FakeMQTT())
+    publisher._loop = asyncio.get_running_loop()
+    commands: list[tuple[str, str]] = []
+
+    async def handler(sequence_id: str, action: str) -> None:
+        commands.append((sequence_id, action))
+
+    publisher.on_sequence_command = handler
+    for retain in (True, False):
+        msg = SimpleNamespace(topic="naiad/start_seq_1/set", payload=b"PRESS", retain=retain)
+        publisher._on_message(None, None, msg)
+        await asyncio.sleep(0.02)
+        assert len(commands) == (0 if retain else 1)
+
+
+async def test_changed_discovery_prefix_clears_the_old_topics(
+    minimal_config: AppConfig, engine
+) -> None:
+    client = FakeMQTT()
+    publisher = StatsPublisher(minimal_config, lambda: Session(engine), client=client)
+    await publisher.publish_all()
+    minimal_config.mqtt.discovery_prefix = "ha2"
+    publisher._discovered.clear()
+    await publisher.publish_all()
+    assert client.by_topic("homeassistant/switch/naiad/master/config") == ""
+    assert client.by_topic("ha2/switch/naiad/master/config")
+
+
+@pytest.mark.parametrize("payload", ["", "OFF", "garbage"])
+async def test_button_ignores_anything_but_a_press(
+    minimal_config: AppConfig, engine, payload: str
+) -> None:
+    """Clearing a retained message publishes an empty payload to the command topic —
+    that must not start a sequence."""
+    publisher = StatsPublisher(minimal_config, lambda: Session(engine), client=FakeMQTT())
+    commands: list[tuple[str, str]] = []
+
+    async def handler(sequence_id: str, action: str) -> None:
+        commands.append((sequence_id, action))
+
+    publisher.on_sequence_command = handler
+    await publisher.handle_command("naiad/start_seq_1/set", payload)
+    assert commands == []

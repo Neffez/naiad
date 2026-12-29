@@ -4,10 +4,12 @@ import math
 from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from types import SimpleNamespace
 from typing import Any
+
+from sqlmodel import col, select
 
 from naiad.config import (
     STAIRCASE_RETRY_ON_FAILURE_S,
@@ -17,7 +19,7 @@ from naiad.config import (
     ZoneConfig,
     staircase_retrigger_interval_min,
 )
-from naiad.domain.models import ActiveRun, RunHistory
+from naiad.domain.models import ActiveRun, ResumeSnapshot, RunHistory
 from naiad.domain.resume import (
     clear_active_run,
     clear_all_snapshots,
@@ -563,6 +565,7 @@ class SequenceRunner:
                 start_index=0,
                 start_remaining=None,
                 override_min=duration_min,
+                explicit_duration=True,
             )
         except asyncio.CancelledError:
             raise
@@ -584,7 +587,10 @@ class SequenceRunner:
             clear_snapshot(session, run_id)
         run.stop_event.set()
         if run.task:
-            await run.task
+            # Shielded: cancelling the *caller* (e.g. a wind-abort task whose alarm
+            # just cleared, or an aborted request) must never propagate into the run
+            # task — that would interrupt it between "stop" and the valve close.
+            await asyncio.shield(run.task)
 
     async def pause(self, run_id: str) -> None:
         run = self._runs.get(run_id)
@@ -592,7 +598,7 @@ class SequenceRunner:
             raise NotRunning
         run.pause_event.set()
         if run.task:
-            await run.task
+            await asyncio.shield(run.task)  # see stop()
 
     def discard_snapshot(self, sequence_id: str) -> None:
         """Drop a paused sequence's resume snapshot (cancel without resuming)."""
@@ -622,9 +628,21 @@ class SequenceRunner:
             start_index = 0
             start_remaining: float | None = None
             if snapshot is not None:
-                start_index = snapshot.zone_index
-                start_remaining = snapshot.remaining_min
-                run.triggered_by = "resume"
+                resume_index = self._snapshot_zone_index(run.seq, snapshot)
+                if resume_index is None:
+                    logger.warning(
+                        "Paused zone '%s' is no longer part of '%s' — starting from the top",
+                        snapshot.zone_id,
+                        sequence_id,
+                    )
+                else:
+                    start_index = resume_index
+                    start_remaining = snapshot.remaining_min
+                    run.triggered_by = "resume"
+                    if override_min is None:
+                        # Keep the duration the paused run was started with for the
+                        # zones after the resumed one.
+                        override_min = snapshot.explicit_duration_min
                 with self._session_factory() as session:
                     clear_snapshot(session, sequence_id)
 
@@ -634,6 +652,7 @@ class SequenceRunner:
                 start_index,
                 start_remaining,
                 override_min,
+                explicit_duration=override_min is not None,
             )
         except asyncio.CancelledError:
             # Process shutdown/restart — keep the ActiveRun record so the run can
@@ -647,6 +666,20 @@ class SequenceRunner:
             )
         finally:
             self._runs.pop(sequence_id, None)
+
+    @staticmethod
+    def _snapshot_zone_index(seq: SequenceConfig, snapshot: ResumeSnapshot) -> int | None:
+        """Where to resume a paused run in the *current* zone list, or None.
+
+        The configuration can be edited while a sequence is paused (no run is
+        live then), so the stored index may point at a different zone or past the
+        end. The zone id is authoritative; the index only disambiguates a zone
+        listed more than once.
+        """
+        idx = snapshot.zone_index
+        if 0 <= idx < len(seq.zones) and seq.zones[idx] == snapshot.zone_id:
+            return idx
+        return seq.zones.index(snapshot.zone_id) if snapshot.zone_id in seq.zones else None
 
     def _effective_seq_params(self, seq: SequenceConfig, sequence_id: str) -> tuple[float, float]:
         """Return (basis_min_per_zone, watchdog_min) with DB overrides applied."""
@@ -807,6 +840,8 @@ class SequenceRunner:
         runs are processed, orphaned valves (not owned by a resumed run) are
         closed. Returns the per-run actions taken (for logging/tests).
         """
+        self._close_interrupted_history()
+
         with self._session_factory() as session:
             records = load_active_runs(session)
 
@@ -908,6 +943,7 @@ class SequenceRunner:
                 )
                 target = SimpleNamespace(switch=record.switch)
                 if await self._safe_turn_off(target, zone_id, attempts=1):
+                    self._close_interrupted_history()
                     self._clear_active_run(record.sequence_id)
                 continue
 
@@ -925,7 +961,45 @@ class SequenceRunner:
                 continue  # another live run owns this switch now — do not close it
             logger.warning("Retrying close of zone %s (turn_off was unconfirmed)", zone_id)
             if await self._safe_turn_off(zone_cfg, zone_id, attempts=1):
+                self._close_interrupted_history()
                 self._clear_active_run(record.sequence_id)
+
+    def _close_interrupted_history(self) -> None:
+        """Finalize history rows left open by a crash or an unhandled run error.
+
+        A row is written at zone start and finalized by the run itself, so an open
+        row without a live run can never be completed any more — it would show as
+        "running" forever and its water would be missing from the totals and the
+        et0_zonal balance. While the ActiveRun record still exists the watered time
+        is known (elapsed, capped at the planned window); otherwise it is unknown
+        and recorded as 0. Purely bookkeeping: a failure must never block the valve
+        recovery that follows.
+        """
+        try:
+            now = datetime.now(UTC).replace(tzinfo=None)
+            with self._session_factory() as session:
+                rows = session.exec(
+                    select(RunHistory).where(col(RunHistory.ended_at).is_(None))
+                ).all()
+                records = {r.sequence_id: r for r in load_active_runs(session)}
+                for row in rows:
+                    if row.sequence_id in self._runs:
+                        continue  # live — the run finalizes its own row
+                    record = records.get(row.sequence_id)
+                    minutes = 0.0
+                    if record is not None and record.zone_started_at == row.started_at:
+                        elapsed = (now - row.started_at).total_seconds() / 60.0
+                        minutes = max(0.0, min(record.zone_planned_min, elapsed))
+                    zone_cfg = self._config.zones.get(row.zone_id)
+                    row.ended_at = row.started_at + timedelta(minutes=minutes)
+                    row.duration_min = minutes
+                    row.liters = minutes / 60.0 * zone_cfg.flow_lph if zone_cfg else 0.0
+                    row.aborted = True
+                    row.abort_reason = "interrupted"
+                    session.add(row)
+                session.commit()
+        except Exception:
+            logger.exception("Could not finalize interrupted history rows")
 
     def _recover_one(self, record: ActiveRun) -> tuple[str, str | None]:
         """Process one persisted run; returns (action, resuming_zone_or_None).
@@ -1010,6 +1084,7 @@ class SequenceRunner:
                 start_index=record.zone_index,
                 start_remaining=remaining_min,
                 override_min=record.run_duration_min,
+                explicit_duration=bool(record.explicit_duration),
             )
         except asyncio.CancelledError:
             raise
@@ -1030,7 +1105,15 @@ class SequenceRunner:
         start_index: int,
         start_remaining: float | None,
         override_min: float | None = None,
+        explicit_duration: bool = False,
     ) -> None:
+        """Water the run's zones in order, one valve at a time.
+
+        ``override_min`` replaces the factor-scaled per-zone duration.
+        ``explicit_duration`` marks it as requested by the user (manual start, plan,
+        standalone zone run), which also overrides the et0_zonal deficit runtimes;
+        crash recovery of an automatic run passes its persisted duration without it.
+        """
         sequence_id = run.run_id
         seq = run.seq
         triggered_by = run.triggered_by
@@ -1047,11 +1130,11 @@ class SequenceRunner:
             # mid-way with an alarming notification (mirrors build_zone_sequence,
             # which does the same for standalone zone runs).
             effective_watchdog = max(effective_watchdog, duration_min + 10.0)
-            # Crash recovery of a real sequence still derives per-zone deficit
+            # Crash recovery of an automatic run still derives per-zone deficit
             # runtimes for the zones AFTER the resumed one (the resumed zone keeps
-            # its persisted remaining); a standalone zone run never does, so its
-            # explicit duration is honored verbatim.
-            if not run.is_zone_run:
+            # its persisted remaining); an explicitly requested duration is honored
+            # verbatim — neither shortened nor skipped by et0_zonal.
+            if not explicit_duration:
                 zonal_durations = self._zonal_durations(seq)
                 if zonal_durations:
                     effective_watchdog = max(
@@ -1084,6 +1167,24 @@ class SequenceRunner:
             zone_duration = start_remaining if start_remaining is not None and resuming else planned
             start_remaining = None  # only applies to first resumed zone
 
+            # A stop/pause that arrived while the previous valve was closing must not
+            # open the next one, not even briefly (e.g. a rain abort between zones).
+            if run.stop_event.is_set():
+                logger.info("run %s stopped before opening zone %s", sequence_id, zone_id)
+                break
+            if run.pause_event.is_set():
+                logger.info("run %s paused before opening zone %s", sequence_id, zone_id)
+                with self._session_factory() as session:
+                    save_pause_snapshot(
+                        session,
+                        sequence_id,
+                        zone_id,
+                        i,
+                        zone_duration,
+                        duration_min if explicit_duration else None,
+                    )
+                break
+
             started_at = datetime.now(UTC)
             run.current_zone = ZoneProgress(
                 zone_id=zone_id, started_at=started_at, duration_min=zone_duration
@@ -1099,6 +1200,7 @@ class SequenceRunner:
                     duration_min,
                     triggered_by,
                     zone_cfg.switch,
+                    explicit_duration,
                 )
             # Record the run in history immediately at start (ended_at/duration/
             # liters filled in when the zone ends) so it shows up in the history
@@ -1303,7 +1405,14 @@ class SequenceRunner:
             if result == _PAUSE:
                 remaining = zone_duration - actual_min
                 with self._session_factory() as session:
-                    save_pause_snapshot(session, sequence_id, zone_id, i, max(0.0, remaining))
+                    save_pause_snapshot(
+                        session,
+                        sequence_id,
+                        zone_id,
+                        i,
+                        max(0.0, remaining),
+                        duration_min if explicit_duration else None,
+                    )
                 self._clear_active_run(sequence_id)
                 return
 
@@ -1317,8 +1426,9 @@ class SequenceRunner:
                 self._clear_active_run(sequence_id)
                 return
 
-        # All zones completed normally — or none ran at all (et0_zonal skipped
-        # every saturated zone). Either way nothing is left to recover.
+        # All zones completed normally, the run was stopped/paused between two zones,
+        # or none ran at all (et0_zonal skipped every saturated zone). Either way
+        # nothing is left to recover.
         if not opened_any:
-            logger.info("run %s finished without opening a valve (all zones skipped)", sequence_id)
+            logger.info("run %s finished without opening a valve", sequence_id)
         self._clear_active_run(sequence_id)

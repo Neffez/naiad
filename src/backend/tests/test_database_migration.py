@@ -111,3 +111,14 @@ def test_zone_water_balance_table_created(monkeypatch, tmp_path) -> None:
     create_tables()
     assert inspect(database.get_engine()).has_table("zone_water_balance")
     monkeypatch.setattr(database, "_engine", None)
+
+
+def test_adds_explicit_duration_to_legacy_recovery_tables() -> None:
+    """Databases written before explicit durations were tracked gain the columns."""
+    engine = create_engine("sqlite:///:memory:")
+    with engine.begin() as conn:
+        for table in ("active_run", "resume_snapshot"):
+            conn.execute(text(f"CREATE TABLE {table} (sequence_id VARCHAR PRIMARY KEY)"))
+    _add_missing_columns(engine)
+    assert "explicit_duration" in _columns(engine, "active_run")
+    assert "explicit_duration_min" in _columns(engine, "resume_snapshot")

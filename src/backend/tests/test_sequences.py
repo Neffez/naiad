@@ -1486,3 +1486,222 @@ async def test_pause_endpoint_rejects_standalone_zone_runs(
     with pytest.raises(HTTPException) as exc:
         await pause_sequence(zone_run_id("zone_a"), None, fast_config, runner)
     assert exc.value.status_code == 404
+
+
+# ── Cancellation, explicit durations, resume and history bookkeeping ───────────
+
+
+def _two_zone_config(minimal_config: AppConfig, **seq: Any) -> AppConfig:
+    data = minimal_config.model_dump()
+    data["sequences"]["seq_1"].update({"zones": ["zone_a", "zone_b"], **seq})
+    return AppConfig.model_validate(data)
+
+
+async def test_cancelling_the_stop_caller_does_not_interrupt_the_valve_close(
+    minimal_config: AppConfig, engine
+) -> None:
+    """Cancelling whoever awaits stop() must not cancel the run task itself: that
+    would interrupt it before the valve is closed."""
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    class SlowOffDriver(FakeDriver):
+        async def turn_off(self, zone: Any) -> None:
+            closing.set()
+            await release.wait()
+            await super().turn_off(zone)
+
+    driver = SlowOffDriver()
+    runner = SequenceRunner(minimal_config, driver, lambda: Session(engine))
+    await runner.start("seq_1")
+    await asyncio.sleep(0)
+    run_task = _task(runner, "seq_1")
+
+    stopper = asyncio.create_task(runner.stop("seq_1", reason="wind"))
+    await asyncio.wait_for(closing.wait(), timeout=1.0)
+    stopper.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopper
+    release.set()
+    await asyncio.wait_for(run_task, timeout=1.0)
+
+    assert driver.off_calls == ["switch.zone_a"]
+    with Session(engine) as session:
+        row = session.exec(select(RunHistory)).one()
+        assert not load_active_runs(session)
+    assert row.ended_at is not None
+    assert row.abort_reason == "wind"
+
+
+async def test_explicit_duration_wins_over_zonal_runtime(
+    minimal_config: AppConfig, driver: FakeDriver, engine
+) -> None:
+    """A manually chosen duration is applied verbatim in et0_zonal mode, even to a
+    zone whose soil is at field capacity."""
+    config = _zonal_config(minimal_config)
+    with Session(engine) as session:
+        session.add(ZoneWaterBalance(zone_id="zone_a", balance_mm=25.0, reservoir_mm=25.0))
+        session.commit()
+    runner = SequenceRunner(config, driver, lambda: Session(engine))
+    await runner.start("seq_1", override_min=12.0)
+    await asyncio.sleep(0)
+
+    zone = runner.status_of("seq_1").current_zone
+    assert zone is not None and zone.duration_min == 12.0
+    with Session(engine) as session:
+        assert load_active_runs(session)[0].explicit_duration is True
+    await runner.stop("seq_1")
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+async def test_recovery_honours_whether_the_duration_was_explicit(
+    minimal_config: AppConfig, driver: FakeDriver, engine, explicit: bool
+) -> None:
+    data = _zonal_config(minimal_config).model_dump()
+    data["sequences"]["seq_1"]["zones"] = ["zone_b", "zone_a"]
+    config = AppConfig.model_validate(data)
+    with Session(engine) as session:
+        session.add(ZoneWaterBalance(zone_id="zone_a", balance_mm=20.0, reservoir_mm=25.0))
+        session.commit()
+    runner = SequenceRunner(config, driver, lambda: Session(engine))
+    captured: list[bool] = []
+    original = runner._run_zones
+
+    async def spy(*args: Any, **kwargs: Any) -> None:
+        captured.append(kwargs["explicit_duration"])
+        await original(*args, **kwargs)
+
+    runner._run_zones = spy  # type: ignore[method-assign]
+    with Session(engine) as session:
+        save_active_run(
+            session, "seq_1", 0, datetime.now(UTC), 10.0, 10.0, "manual", "switch.zone_b", explicit
+        )
+    await runner.recover_runs()
+    await asyncio.sleep(0)
+    assert captured == [explicit]
+    await runner.stop("seq_1")
+
+
+async def test_resume_keeps_the_explicit_duration_for_later_zones(
+    minimal_config: AppConfig, driver: FakeDriver, engine
+) -> None:
+    """Start with 7 min/zone, pause, resume: the following zones still get 7 min,
+    not the configured basis of 30."""
+    config = _two_zone_config(minimal_config)
+    runner = SequenceRunner(config, driver, lambda: Session(engine))
+    await runner.start("seq_1", override_min=7.0)
+    await asyncio.sleep(0)
+    await runner.pause("seq_1")
+    with Session(engine) as session:
+        snap = load_snapshot(session, "seq_1")
+        assert snap is not None and snap.explicit_duration_min == 7.0
+        snap.remaining_min = 0.0005  # let the resumed zone finish quickly
+        session.add(snap)
+        session.commit()
+
+    await runner.start("seq_1")
+    for _ in range(100):
+        zone = runner.status_of("seq_1").current_zone
+        if zone is not None and zone.zone_id == "zone_b":
+            break
+        await asyncio.sleep(0.01)
+    assert zone is not None
+    assert (zone.zone_id, zone.duration_min) == ("zone_b", 7.0)
+    await runner.stop("seq_1")
+
+
+@pytest.mark.parametrize(
+    ("zones", "expected_switch", "expected_min"),
+    [
+        (["zone_b", "zone_a"], "switch.zone_a", 3.0),  # reordered: follow the zone id
+        (["zone_b"], "switch.zone_b", 30.0),  # paused zone removed: start from the top
+    ],
+)
+async def test_resume_after_config_change_follows_the_zone(
+    minimal_config: AppConfig,
+    driver: FakeDriver,
+    engine,
+    zones: list[str],
+    expected_switch: str,
+    expected_min: float,
+) -> None:
+    from naiad.domain.resume import save_pause_snapshot
+
+    config = _two_zone_config(minimal_config)
+    config.sequences["seq_1"].zones = zones
+    with Session(engine) as session:
+        save_pause_snapshot(session, "seq_1", "zone_a", 0, 3.0)
+    runner = SequenceRunner(config, driver, lambda: Session(engine))
+    await runner.start("seq_1")
+    await asyncio.sleep(0)
+    zone = runner.status_of("seq_1").current_zone
+    assert zone is not None and zone.duration_min == expected_min
+    assert driver.on_calls == [expected_switch]
+    await runner.stop("seq_1")
+
+
+@pytest.mark.parametrize("action", ["stop", "pause"])
+async def test_stop_or_pause_between_zones_never_opens_the_next_valve(
+    minimal_config: AppConfig, engine, action: str
+) -> None:
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    class SlowOffDriver(FakeDriver):
+        async def turn_off(self, zone: Any) -> None:
+            closing.set()
+            await release.wait()
+            await super().turn_off(zone)
+
+    driver = SlowOffDriver()
+    config = _two_zone_config(minimal_config, basis_min_per_zone=0.001, range=[0.0, 0.01])
+    runner = SequenceRunner(config, driver, lambda: Session(engine))
+    await runner.start("seq_1")
+    await asyncio.wait_for(closing.wait(), timeout=2.0)  # zone_a done, now closing
+    caller = asyncio.create_task(getattr(runner, action)("seq_1"))
+    await asyncio.sleep(0)
+    release.set()
+    await asyncio.wait_for(caller, timeout=2.0)
+
+    assert driver.on_calls == ["switch.zone_a"]
+    with Session(engine) as session:
+        snap = load_snapshot(session, "seq_1")
+        assert not load_active_runs(session)
+    if action == "pause":
+        assert snap is not None and (snap.zone_id, snap.zone_index) == ("zone_b", 1)
+    else:
+        assert snap is None
+
+
+async def test_recovery_finalizes_interrupted_history_rows(
+    minimal_config: AppConfig, driver: FakeDriver, engine
+) -> None:
+    """Rows left open by a crash are closed: with the known watering time when the
+    ActiveRun record still exists, otherwise with 0."""
+    started = datetime.now(UTC) - timedelta(minutes=12)
+    with Session(engine) as session:
+        for zone_id, seq_id in (("zone_a", "seq_1"), ("zone_b", "seq_wind")):
+            session.add(
+                RunHistory(
+                    zone_id=zone_id,
+                    sequence_id=seq_id,
+                    started_at=started.replace(tzinfo=None),
+                    triggered_by="cron",
+                )
+            )
+        session.commit()
+        save_active_run(session, "seq_1", 0, started, 30.0, 30.0, "cron", "switch.zone_a")
+
+    runner = SequenceRunner(minimal_config, driver, lambda: Session(engine))
+    assert await runner.recover_runs() == ["resumed"]
+    await asyncio.sleep(0)
+    with Session(engine) as session:
+        rows = {
+            r.zone_id: r
+            for r in session.exec(select(RunHistory)).all()
+            if r.abort_reason == "interrupted"
+        }
+        open_rows = [r for r in session.exec(select(RunHistory)).all() if r.ended_at is None]
+    assert rows["zone_a"].duration_min == pytest.approx(12.0, abs=0.1)
+    assert rows["zone_a"].liters == pytest.approx(100.0, abs=1.0)  # 12 min at 500 L/h
+    assert rows["zone_b"].duration_min == 0.0
+    assert [r.triggered_by for r in open_rows] == ["resume"]  # only the live run
+    await runner.stop("seq_1")

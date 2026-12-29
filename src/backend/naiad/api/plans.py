@@ -144,8 +144,12 @@ async def create_plan(
     else:
         raise HTTPException(422, f"Unknown mode: {body.mode!r}")
 
-    if scheduled_at <= datetime.now(UTC):
+    now = datetime.now(UTC)
+    if scheduled_at <= now:
         raise HTTPException(422, "scheduled_at must be in the future")
+    # Same horizon as in_hours; also keeps the UTC conversion below from overflowing.
+    if scheduled_at - now > timedelta(hours=_MAX_PLAN_HOURS):
+        raise HTTPException(422, f"scheduled_at must be within {_MAX_PLAN_HOURS} hours")
 
     plan = Plan(
         id=str(uuid.uuid4()),

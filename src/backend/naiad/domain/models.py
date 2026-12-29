@@ -141,6 +141,10 @@ class ResumeSnapshot(SQLModel, table=True):
     zone_id: str
     zone_index: int
     remaining_min: float
+    # The per-zone duration the run was explicitly started with (manual start or
+    # plan override), so resuming keeps it for the remaining zones. NULL = the run
+    # used the factor-scaled / deficit-based duration, which is recomputed.
+    explicit_duration_min: float | None = None
     paused_at: NaiveDatetime
 
 
@@ -163,6 +167,10 @@ class ActiveRun(SQLModel, table=True):
     zone_started_at: NaiveDatetime
     zone_planned_min: float  # planned duration of the current zone (for staleness/remaining)
     run_duration_min: float  # per-zone duration for the subsequent zones
+    # True when run_duration_min was requested explicitly (manual start / plan
+    # override): recovery must then honour it verbatim instead of re-deriving
+    # et0_zonal deficit runtimes. NULL (pre-migration rows) reads as False.
+    explicit_duration: bool = False
     triggered_by: str
 
 

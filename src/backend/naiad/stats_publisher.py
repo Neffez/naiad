@@ -196,6 +196,8 @@ class StatsPublisher:
         # entities of removed zones/sequences can be withdrawn from HA.
         self._advertised: dict[str, str] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        # stop() awaits, so two quick config changes must not re-dial concurrently.
+        self._restart_lock = asyncio.Lock()
         # Invoked for a start/stop button press with (sequence_id, "start"|"stop").
         # Wired in main to the shared run gates and the idempotent stop path; a
         # press without a handler is logged and dropped.
@@ -416,7 +418,10 @@ class StatsPublisher:
                 disconnect()
             loop_stop = getattr(self._client, "loop_stop", None)
             if loop_stop is not None:
-                loop_stop()
+                # Joins paho's network thread, which can sit in a blocking connect to
+                # an unreachable broker for seconds — never do that on the event loop
+                # that drives the valve timers.
+                await asyncio.to_thread(loop_stop)
         except Exception:
             logger.debug("Error while stopping MQTT bridge", exc_info=True)
 
@@ -435,15 +440,18 @@ class StatsPublisher:
 
     async def _restart(self) -> None:
         """Re-dial the broker after its connection settings changed at runtime."""
-        await self.stop()
-        self._client = None
-        self._connected = False
-        self._owns_client = False
-        self._active_signature = None
-        self._active_availability_topic = None
-        self._discovered.clear()
-        self._advertised.clear()
-        await self.start()
+        async with self._restart_lock:
+            if self._client is not None and self._connection_signature() == self._active_signature:
+                return  # a queued restart already picked up the latest settings
+            await self.stop()
+            self._client = None
+            self._connected = False
+            self._owns_client = False
+            self._active_signature = None
+            self._active_availability_topic = None
+            self._discovered.clear()
+            self._advertised.clear()
+            await self.start()
 
     # ── paho callbacks (run on paho's network thread) ──────────────────────────
 
@@ -469,6 +477,11 @@ class StatsPublisher:
 
     def _on_message(self, client: Any, userdata: Any, msg: Any) -> None:
         """Inbound command (paho network thread) — hand off to the event loop."""
+        if getattr(msg, "retain", False):
+            # A retained command is replayed by the broker on every (re)connect: a
+            # retained "start" press would water again after each restart.
+            logger.warning("Ignoring retained MQTT command on %s", msg.topic)
+            return
         raw = msg.payload
         payload = raw.decode("utf-8", errors="replace") if isinstance(raw, bytes) else str(raw)
         if self._loop is None:
@@ -512,6 +525,9 @@ class StatsPublisher:
             if spec.object_id in self._discovered:
                 continue
             topic = self._discovery_topic(spec)
+            previous = self._advertised.get(spec.object_id)
+            if previous is not None and previous != topic:
+                self._publish(previous, "")  # discovery prefix changed
             self._publish(topic, json.dumps(self._discovery_payload(spec)))
             self._discovered.add(spec.object_id)
             self._advertised[spec.object_id] = topic
@@ -641,6 +657,10 @@ class StatsPublisher:
         for action_prefix, action in (("start_", "start"), ("stop_", "stop")):
             if not object_id.startswith(action_prefix):
                 continue
+            if payload.upper() != _PRESS:
+                # Notably the empty payload that *clears* a retained message.
+                logger.warning("Ignoring MQTT %s command with payload %r", action, payload)
+                return
             sequence_id = object_id[len(action_prefix) :]
             if sequence_id not in self._config.sequences:
                 logger.warning("MQTT %s command for unknown sequence '%s'", action, sequence_id)

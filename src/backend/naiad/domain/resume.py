@@ -11,12 +11,14 @@ def save_pause_snapshot(
     zone_id: str,
     zone_index: int,
     remaining_min: float,
+    explicit_duration_min: float | None = None,
 ) -> None:
     existing = session.get(ResumeSnapshot, sequence_id)
     if existing:
         existing.zone_id = zone_id
         existing.zone_index = zone_index
         existing.remaining_min = remaining_min
+        existing.explicit_duration_min = explicit_duration_min
         existing.paused_at = datetime.now(UTC)
         session.add(existing)
     else:
@@ -26,6 +28,7 @@ def save_pause_snapshot(
                 zone_id=zone_id,
                 zone_index=zone_index,
                 remaining_min=remaining_min,
+                explicit_duration_min=explicit_duration_min,
                 paused_at=datetime.now(UTC),
             )
         )
@@ -69,6 +72,7 @@ def save_active_run(
     run_duration_min: float,
     triggered_by: str,
     switch: str | None = None,
+    explicit_duration: bool = False,
 ) -> None:
     existing = session.get(ActiveRun, sequence_id)
     if existing:
@@ -78,6 +82,7 @@ def save_active_run(
         existing.run_duration_min = run_duration_min
         existing.triggered_by = triggered_by
         existing.switch = switch
+        existing.explicit_duration = explicit_duration
         session.add(existing)
     else:
         session.add(
@@ -89,6 +94,7 @@ def save_active_run(
                 run_duration_min=run_duration_min,
                 triggered_by=triggered_by,
                 switch=switch,
+                explicit_duration=explicit_duration,
             )
         )
     session.commit()

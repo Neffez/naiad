@@ -1,7 +1,10 @@
 import math
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from typing import Annotated
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query
+from pydantic import Field
 from sqlmodel import Session, col, delete, func, select
 
 from naiad.api.schemas import (
@@ -17,9 +20,12 @@ from naiad.database import get_session
 from naiad.dependencies import get_config, require_auth
 from naiad.domain.models import DecisionLog, RunHistory, ZoneWaterBalance
 from naiad.domain.sequences import zone_id_of_run
-from naiad.timeutil import local_date_to_utc, local_day_start_utc, now_utc_naive
+from naiad.timeutil import local_date_to_utc, now_utc_naive
 
 router = APIRouter(tags=["history"])
+
+# Bounded: the UTC conversion of the calendar's extreme dates overflows (→ 500).
+_FilterDate = Annotated[date, Field(ge=date(1970, 1, 1), le=date(9998, 12, 31))]
 
 
 @router.get("/history", response_model=PaginatedHistoryResponse)
@@ -31,8 +37,8 @@ async def get_history(
     per_page: int = Query(default=50, ge=1, le=200),
     sequence_id: str | None = Query(default=None),
     zone_id: str | None = Query(default=None),
-    from_date: date | None = Query(default=None, alias="from"),
-    to_date: date | None = Query(default=None, alias="to"),
+    from_date: _FilterDate | None = Query(default=None, alias="from"),
+    to_date: _FilterDate | None = Query(default=None, alias="to"),
 ) -> PaginatedHistoryResponse:
     query = select(RunHistory)
 
@@ -146,8 +152,10 @@ async def get_history_summary(
     — unlike a client summing one page of /history rows.
     """
     # Window start: local midnight of (today - (days - 1)), as naive UTC to
-    # match how started_at is stored.
-    start = local_day_start_utc(config.timezone) - timedelta(days=days - 1)
+    # match how started_at is stored. Subtract calendar days, not 24 h steps, so a
+    # DST change inside the window doesn't shift the boundary by an hour.
+    today = datetime.now(UTC).astimezone(ZoneInfo(config.timezone)).date()
+    start = local_date_to_utc(config.timezone, today - timedelta(days=days - 1))
 
     liters, runs, avg_duration = session.exec(
         select(
@@ -179,7 +187,7 @@ async def get_history_summary(
 async def delete_history(
     _: None = Depends(require_auth),
     session: Session = Depends(get_session),
-    older_than_days: int | None = Query(default=None, ge=1),
+    older_than_days: int | None = Query(default=None, ge=1, le=36500),
 ) -> DeleteHistoryResponse:
     """Delete run history (runs and the decision log).
 

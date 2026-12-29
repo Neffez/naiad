@@ -52,3 +52,15 @@ async def test_list_plans_includes_overdue_pending_plan(minimal_config: AppConfi
         session.commit()
         plans = await list_plans(None, minimal_config, session)
     assert len(plans) == 1
+
+
+async def test_create_plan_rejects_a_date_beyond_the_horizon(
+    minimal_config: AppConfig, engine
+) -> None:
+    """The far end of the calendar would overflow the UTC conversion (500)."""
+    body = CreatePlanRequest(
+        sequence_id="seq_1", mode="at_datetime", value="9999-12-31T23:59:00-12:00"
+    )
+    with Session(engine) as session, pytest.raises(HTTPException) as exc:
+        await create_plan(body, None, minimal_config, session)
+    assert exc.value.status_code == 422
