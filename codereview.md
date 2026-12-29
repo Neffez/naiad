@@ -1,75 +1,60 @@
-# Naiad — Code Review (2026-11-20)
+# Naiad — Code Review (2026-12-29)
 
-Full review of the backend (`src/backend/naiad/`), frontend (`src/frontend/src/`),
-build/CI setup and the Home Assistant add-on repository (`app-naiad`), with a
-focus on bugs and architecture. Everything clearly fixable was fixed in the same
-change, with regression tests; what remains below needs a decision.
+Full review of the backend (`src/backend/naiad/`), frontend (`src/frontend/src/`)
+and the container image on top of the 2026-11-20 review (see the git history of this
+file). Everything clearly fixable was fixed in the same change with regression
+tests; what remains below needs a decision.
 
-Verification after the changes: pytest 481 passed (+33), vitest 55 passed (+2),
-ruff, ruff format, mypy (strict), eslint, `tsc -b`, `vite build`, typegen
-consistency — all green. A uvicorn smoke run (no HA) confirmed the SPA
-fallback, API 404s and config validation.
-
-Feature ideas live separately in `future_improvements.md`.
-
----
-
-## Overall assessment
-
-The architecture remains strong: clean `api/ → domain/ → drivers/ha_client`
-layering, layered valve safety (ActiveRun, per-switch PendingClose, watchdog,
-staircase net, reconcile-on-reconnect), deliberate await-free critical
-sections, and comments that explain the *why*. Most bugs found this round sit
-at the **seams**: config round-trips through the UI, retry loops that also
-notify, third-party semantics (APScheduler cron, MQTT discovery), and the build
-not using the lockfile.
+Verification: pytest 516 passed, vitest 63 passed, ruff, ruff format, mypy (strict),
+eslint, `tsc -b`, typegen consistency. The image was run in an isolated Docker network
+against a mock Home Assistant and a Mosquitto broker: the previous image was killed
+mid-run and the new one started on the same database (migration + crash recovery),
+followed by API/MQTT scenarios and a headless-browser pass over the UI.
 
 ---
 
 ## Fixed in this review
 
-### Backend — bugs
+### Valve safety and runs
 | # | Finding | Fix |
 |---|---|---|
-| 1 | `_run_zones` crashed with `UnboundLocalError` when every zone was skipped (et0_zonal, all saturated): the cleanup helper was defined inside the loop body. Logged as "unhandled error". | Cleanup inlined; an all-skipped run ends normally and is logged. |
-| 2 | `merge_factor_config` (raises on invalid overrides) was used in the runner (`_zonal_durations`), the hourly/reconnect refreshes and the MQTT publisher. A stored override invalidated by a later config change crashed a run before its first valve opened, aborted the HA-reconnect callback and blanked all MQTT publishing. | All read paths use the tolerant `load_factor_config`; only the settings PATCH still validates strictly (422). |
-| 3 | A plan (or deferred cron run) blocked by a long run is retried every minute — and pushed a conflict notification on **every** retry (unbounded for plans). | Conflict is announced once per plan/deferred run (`_conflict_notified`). |
-| 4 | Saving the configuration in the UI reset `language` (server notifications back to English) and `auth.ingress` (re-enabling ingress trust / resetting its IP) because the UI document does not carry them. | `carry_unexposed_fields` keeps both on PUT. |
-| 5 | APScheduler 3.x numbers cron weekdays 0=Monday; every crontab reference uses 0/7=Sunday, 1=Monday. An advanced cron `0 6 * * 1-5` fired **Tue–Sat**; `7` was rejected. | `to_apscheduler_crontab` rewrites numeric weekday fields to day names with standard semantics (schedules + evening reminder). |
-| 6 | Invalid cron expressions (advanced schedule, reminder) were accepted and silently skipped at registration — the sequence just never ran. | Validated at the API boundary (PUT/import → 422). Not in the pydantic model, so a stored bad value cannot block startup. |
-| 7 | `bcrypt.checkpw` (~0.25 s CPU) ran on the event loop inside `async def login`, delaying valve timers/requests on every attempt. | Runs in a worker thread; `$2y$` hashes are recognized. |
-| 8 | Expired auth tokens were never deleted. | Pruned whenever a token is issued. |
-| 9 | `POST /plans` with `in_hours` = `nan`/`inf`/huge → 500 (timedelta overflow). | Finite, `(0, 8784]` hours, else 422. |
-| 10 | `GET /plans` hid due plans that are still retrying (conflict/busy) — invisible and impossible to cancel. | Lists every pending plan. |
-| 11 | The dashboard "next run" ignored user-skipped occurrences (the upcoming list honoured them). | Built on `upcoming_run_candidates`. |
-| 12 | `POST /sequences/__zone__<id>/pause` paused a standalone zone run and left an orphaned snapshot. | 404 for non-sequences (documented in OpenAPI). |
-| 13 | SPA fallback answered unknown `/api/*` paths with `index.html` + 200. | Unknown API paths stay 404. |
-| 14 | HA client: a clean websocket close reconnected immediately (hot loop possible); removed entities stayed in the state cache forever; numeric day bucketing used a different boundary rule than rain bucketing. | 1 s pause after clean close; cache eviction on `new_state=None`; shared `day_index`. |
-| 15 | WebSocket handshake/loop assumed JSON objects (`[]` → AttributeError). | Type-checked. |
-| 16 | MQTT: enabling/re-pointing the bridge in the UI did nothing until a restart; removed zones/sequences left "unavailable" ghost entities; `object_id` is deprecated in HA (2025.10+); fire-and-forget task without reference. | Live re-dial on broker-setting changes; empty retained discovery withdraws removed entities; `default_entity_id` sent alongside `object_id`; task references kept. Port validated 1–65535. |
+| 1 | Cancelling the caller of `runner.stop()` cancelled the run task itself. A wind alarm clearing while its abort was closing the valve left the valve open until the next plan tick. | The run task is shielded; an abort past its threshold is no longer cancellable. |
+| 2 | Clearing a retained MQTT message (empty payload) on a start topic **started the sequence**; a retained press was replayed on every reconnect. | Buttons only accept `PRESS`; retained commands are ignored. |
+| 3 | Rain that started while HA was unreachable never aborted a run that kept going: only events, not the state after reconnect, were evaluated. | State differences found on reconnect are replayed to the listeners; removed entities are evicted. |
+| 4 | A stop, rain abort or pause arriving while one valve was closing still opened the next one briefly. | Checked before every zone. |
+| 5 | In `et0_zonal` mode an explicitly chosen duration was replaced by the deficit runtime (or the zone skipped), although the dialog promises the set duration. | Explicit durations win, also after a crash (`active_run.explicit_duration`). |
+| 6 | Pausing and resuming a run lost its chosen duration: the remaining zones ran for the configured basis. | Stored in the snapshot (`resume_snapshot.explicit_duration_min`). |
+| 7 | Resuming used the stored zone *index*; after editing the zone list it watered the wrong zone or nothing. | Resolved by zone id. |
 
-### Frontend — bugs
+### Watering decisions
 | # | Finding | Fix |
 |---|---|---|
-| 17 | `NumberField`: Enter committed the value but also triggered the form's implicit submit with the parent's **previous** value — e.g. in the planner, typing `6` h + Enter scheduled the run in 4 h. | `preventDefault` on Enter (regression test). |
-| 18 | History showed every non-manual run as "Scheduled" (external valve activity, MQTT, resume, plans). | Real trigger source labels (+ i18n keys). |
-| 19 | Settings dirty markers missed frost/cistern (Connection) and water price (Advanced). | Included in the section slices. |
-| 20 | Planner: double submit created duplicate plans; plan deletion failed silently. | Button disabled while pending; error toast. |
-| 21 | Path parameters were not URL-encoded (IDs from imported YAML may contain any character). | `encodeURIComponent`. |
+| 8 | The season sensor is documented as optional, but leaving it empty meant "season off": no automatic run ever started. | Not configured = no winter pause. A configured but unreadable sensor still blocks. |
+| 9 | The daily forecast peak contained yesterday's value (still shown at midnight) all day, and yesterday's peak stayed cached after midnight. | Carried-over state excluded; peaks expire at local midnight. |
+| 10 | Rain during an "unavailable" gap of the rain sensor was lost for the rain credit and ET₀ balances. | Compared with the last numeric reading. |
+| 11 | `nan`/`inf` in recorder history could poison maxima, credits and factors. | Non-finite states are ignored. |
+| 12 | A second run within the hour used the zone balance from *before* the first and watered twice (`et0_zonal`). | Balance is recomputed after every recorded run. |
+| 13 | A skipped occurrence that fired late (within its misfire grace) ran anyway. | Matching covers the grace time. |
 
-### Build / architecture
+### API, security, robustness
 | # | Finding | Fix |
 |---|---|---|
-| 22 | The Docker image ignored `uv.lock` and let pip resolve the open `>=` ranges at build time → production could ship untested majors (e.g. the sqlmodel/FastAPI breaks below). | Image installs exactly the locked set (`uv export --locked`). |
-| 23 | Pre-commit hooks pinned ruff 0.4 / mypy 1.10 while CI ran ruff 0.17 / mypy 2.x → commits passed locally and failed CI formatting. | Hooks run the lockfile versions via `uv run --frozen`. |
-| 24 | Add-on built `FROM ghcr.io/neffez/naiad:latest`: the installed app version depended on build time; a cached `latest` could keep an old app after an add-on update. | Pinned to `BUILD_VERSION` (lockstep with the app). |
-| 25 | README referenced a non-existent `ISensorSource`/`HAEntitySensorSource`. | Corrected. |
+| 14 | Since bcrypt moved to a thread, parallel logins passed the lockout check before the first failure was counted (19 instead of 6 guesses in a burst of 30). | Attempts are counted before the check. |
+| 15 | Reloading or bookmarking any `/settings/…` page showed a blank page: relative asset URLs resolved below `/settings/` and got `index.html`. | The shell's URLs are adjusted to the route depth; missing assets are a 404 (`spa.py`). |
+| 16 | HTTP 500 for extreme history dates, `older_than_days` and plan dates, and for an import with an empty `ha:`/`auth:`/`mqtt:` section. | Validated → 422. |
+| 17 | History rows of crashed runs stayed "running" forever and their water was missing from all totals. | Finalized on recovery with the known duration (`abort_reason: interrupted`). |
+| 18 | Changing MQTT settings could block the event loop (valve timers) while paho's thread was joined; a changed discovery prefix left ghost topics. | Joined off-loop, restarts serialized, old topics cleared. |
 
-### Dependency updates
-- Backend (`uv lock --upgrade`): FastAPI 0.165, Starlette 1.10, SQLAlchemy 2.1, sqlmodel 0.0.50, pydantic 2.14, uvicorn 0.54, websockets 17, paho-mqtt 2.2, ruff 0.17, mypy 2.4, pytest 9.2 … APScheduler stays on 3.x (4.x is a rewrite).
-  - **sqlmodel ≥ 0.0.45** maps bare `datetime` fields to a tz-aware `UTCDateTime` that rejects naive values. All table timestamps are now annotated `NaiveDatetime` — storage behaviour is unchanged. Minimum versions raised (`sqlmodel>=0.0.45`, `websockets>=13`).
-  - **FastAPI 0.165** nests included routers as internal `_IncludedRouter` nodes; the OpenAPI contract test walked `app.routes` and silently compared against an empty set. It now uses `app.openapi()`.
-- Frontend: all in-range updates plus majors i18next 27, react-i18next 18, vitest 5, jsdom 31, @testing-library/jest-dom 8. TypeScript 7 is not adopted (typescript-eslint supports < 6.1, openapi-typescript needs ^5 — hence `legacy-peer-deps` stays).
+### Frontend
+| # | Finding | Fix |
+|---|---|---|
+| 19 | Start/pause/stop buttons on the cards could not be used by keyboard (dnd-kit swallowed Enter/Space). | Drag activator limited to the card itself. |
+| 20 | Server notifications ("valve may be open", watchdog, …) were broadcast but never displayed in the app. | Shown as toasts on the dashboard. |
+| 21 | An unreachable server at startup deleted the login token. | Only a 401 does. |
+| 22 | Tabbing through the watering settings stored overrides of untouched values, which then masked config changes; Enter saved twice. | Only real changes are emitted, once. |
+| 23 | The water estimate in the start dialog used a fixed 7.7 L/min. | Uses the zones' configured flow. |
+| 24 | The dashboard's right column was cut off below ~1600 px. | Outer columns shrink first. |
+| 25 | Silent failures (master switch, deleting history), clearing the reminder time produced `NaN` cron, unhelpful planner errors for an empty time. | Toasts / ignored / localized message. |
 
 ---
 
@@ -112,13 +97,19 @@ setup-python/-node v7, setup-uv v10, build-push v7). Not bumped blind because
 they cannot be exercised here. Suggest adding `.github/dependabot.yml` for
 `github-actions`, `npm`, `uv` and `docker` so updates arrive as tested PRs.
 
-### R-7: Smaller items
-- WebSocket in `forward_header` mode does not check `Origin` (cross-site
-  WebSocket reads of status data with the proxy's session cookie; read-only).
-- `_consume_skip` matches the skip against wall-clock fire time; a job running
-  late within its 300 s misfire grace misses the 120 s tolerance.
-- An unhandled runner exception leaves that zone's history row open
-  (`ended_at` NULL) forever.
+### R-7: One-off plans have no expiry
+A plan that became due while Naiad was down (or blocked by a long run) starts as soon
+as possible, even days later. Deferred cron runs expire after 15 minutes. Suggestion: a
+limit for plans too, with a notification.
+
+### R-8: A scheduled run continues a forgotten pause
+If a sequence is paused and never resumed, its next scheduled run waters only the
+remainder. Options: expire snapshots, or let a scheduled run start from the top.
+
+### R-9: Smaller items
+- With `auth.mode: none`, any website open in a browser on the same network can start
+  runs (cross-site POST without a body needs no preflight). In `forward_header` mode
+  the WebSocket does not check `Origin` (read-only).
 - Zone/sequence IDs are not validated; imported YAML can contain characters that
   break MQTT topics (`/`, `+`, `#`). The UI slugifies, so only imports are affected.
 - The service worker skips every path containing `/api/` — under HA ingress
