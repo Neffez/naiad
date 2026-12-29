@@ -18,6 +18,7 @@ export function Sidebar() {
       aria-label={t('a11y.primaryNav')}
       style={{
         width: 80,
+        height: '100%',
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',

@@ -64,12 +64,13 @@ export default function Dashboard() {
     queryKey: queryKeys.preferences,
     queryFn: getPreferences,
   })
-  // Only used for the optional cost display (water_price_per_m3).
+  // Used for the optional cost display and the water estimate in the start dialog.
   const { data: config } = useQuery({ queryKey: queryKeys.config, queryFn: getConfig })
 
   const masterMut = useMutation({
     mutationFn: (on: boolean) => setMaster(on),
     onSuccess: () => qc.invalidateQueries({ queryKey: queryKeys.status }),
+    onError: (e) => toast(e instanceof Error ? e.message : String(e), 'error'),
   })
 
   // Persist a new card order. The dashboard derives its display order from the
@@ -136,7 +137,14 @@ export default function Dashboard() {
       )
       return
     }
-    if (['status_snapshot', 'sequence_changed', 'valve_changed', 'factor_updated'].includes(msg.type)) {
+    if (msg.type === 'notification') {
+      // Run events that need attention even without a phone push target, e.g. a
+      // watchdog abort or a valve that could not be confirmed closed.
+      const note = msg.data as { message: string; level: string }
+      toast(note.message, note.level === 'info' ? 'info' : 'error')
+      return
+    }
+    if (['status_snapshot', 'sequence_changed', 'valve_changed', 'factor_updated', 'ha_state'].includes(msg.type)) {
       qc.invalidateQueries({ queryKey: queryKeys.sequences })
       qc.invalidateQueries({ queryKey: queryKeys.status })
       qc.invalidateQueries({ queryKey: queryKeys.valves })
@@ -214,6 +222,8 @@ export default function Dashboard() {
   }
 
   const masterOn = masterSwitchOn(status)
+  const flowOf = (zoneIds: string[]) =>
+    zoneIds.reduce((sum, id) => sum + (config?.zones[id]?.flow_lph ?? 0), 0)
 
   const weekData = buildWeekData(status, t('weekdaysShort', { returnObjects: true }) as string[])
   const weekCost = formatWaterCost(
@@ -295,7 +305,9 @@ export default function Dashboard() {
         flex: 1,
         padding: '22px 36px 28px',
         display: 'grid',
-        gridTemplateColumns: '360px 1fr 440px',
+        // The outer columns give way first, so the sequence cards stay readable and
+        // the right column is never pushed out of the viewport (it was below ~1600px).
+        gridTemplateColumns: 'minmax(0, 360px) minmax(290px, 1fr) minmax(0, 440px)',
         gap: 22,
         minHeight: 0,
       }}>
@@ -328,7 +340,7 @@ export default function Dashboard() {
             onReorder={(ids) => reorderMut.mutate({ sequence_order: ids })}
             style={{
               display: 'grid',
-              gridTemplateColumns: '1fr 1fr',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 290px), 1fr))',
               gap: 14,
               alignContent: 'start',
             }}
@@ -475,6 +487,7 @@ export default function Dashboard() {
           title={confirmSeq.label}
           subtitle={`${formatSchedule(confirmSeq.schedule, t)} · ${confirmSeq.zones.length} × ${confirmSeq.basis_min_per_zone} min`}
           zones={confirmSeq.zones.length}
+          flowLph={flowOf(confirmSeq.zones.map((z) => z.id))}
           defaultDuration={confirmSeq.basis_min_per_zone}
           onConfirm={(dur) => {
             const seq = confirmSeq
@@ -509,6 +522,7 @@ export default function Dashboard() {
           title={confirmZone.label}
           subtitle={t('confirmZone.subtitle')}
           zones={1}
+          flowLph={flowOf([confirmZone.zone_id])}
           defaultDuration={10}
           onConfirm={(dur) => {
             handleStartZone(confirmZone, dur)

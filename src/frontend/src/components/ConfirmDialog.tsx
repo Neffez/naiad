@@ -27,6 +27,8 @@ interface ConfirmDialogProps {
   subtitle?: string
   color?: string
   zones: number
+  /** Combined flow of the affected zones in L/h, for the water estimate. */
+  flowLph: number
   defaultDuration: number
   onConfirm: (durationMin: number) => void
   onCancel: () => void
@@ -38,6 +40,7 @@ export function ConfirmDialog({
   subtitle,
   color = 'var(--n-teal-500)',
   zones,
+  flowLph,
   defaultDuration,
   onConfirm,
   onCancel,
@@ -62,7 +65,8 @@ export function ConfirmDialog({
 
   if (!open) return null
 
-  const estLiters = Math.round(zones * duration * 7.7)
+  // Zones run one after another, each for `duration` at its own flow rate.
+  const estLiters = Math.round((flowLph / 60) * duration)
   // Non-linear steps: 1 min on the far left, then 5-minute increments. The slider
   // index maps to a discrete duration so dragging snaps to these values.
   const sliderIdx = nearestStepIdx(duration)

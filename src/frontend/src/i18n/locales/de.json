@@ -412,6 +412,7 @@
     "targetZone": "Einzelne Zone",
     "selectSequence": "— Sequenz wählen —",
     "selectZone": "— Zone wählen —",
+    "timeRequired": "Bitte Startzeit angeben.",
     "zoneDurationRequired": "Dauer (min) ist für eine Zone erforderlich",
     "durationPlaceholderZone": "Dauer (min) — erforderlich",
     "durationPlaceholder": "Dauer (min) — leer = Konfig-Standard",
@@ -507,6 +508,7 @@
     "staircase_retrigger_failed": "Treppenlicht-Timer fehlgeschlagen",
     "close_failed": "Ventil nicht geschlossen",
     "start_failed": "Start fehlgeschlagen",
+    "interrupted": "Unterbrochen (Neustart)",
     "wind": "Wind"
   },
   "weekdaysShort": [

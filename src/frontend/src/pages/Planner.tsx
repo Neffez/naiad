@@ -47,7 +47,12 @@ export default function Planner() {
 
   function submit(e: FormEvent) {
     e.preventDefault()
-    const value = mode === 'in_hours' ? parseFloat(hoursValue) : `${dateValue}T${timeValue}`
+    const hours = parseFloat(hoursValue)
+    if (mode === 'in_hours' ? !Number.isFinite(hours) : !dateValue || !timeValue) {
+      setError(t('planner.timeRequired'))
+      return
+    }
+    const value = mode === 'in_hours' ? hours : `${dateValue}T${timeValue}`
     if (target === 'zone') {
       if (!zoneId) return
       // A single-zone plan needs an explicit duration — there is no per-zone default.

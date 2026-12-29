@@ -6,7 +6,7 @@ import { NavLink, Navigate, Route, BrowserRouter as Router, Routes } from 'react
 import { IChart, IHome, ICal, ISettings } from './components/icons'
 import { MasterToggle } from './components/MasterToggle'
 import { Sidebar } from './components/Sidebar'
-import { Toaster } from './components/Toast'
+import { Toaster, toast } from './components/Toast'
 import { WeatherStrip } from './components/WeatherStrip'
 import './i18n'
 import './index.css'
@@ -160,7 +160,11 @@ function AppShell() {
 function PageShell({ title, children }: { title: string; children: React.ReactNode }) {
   const queryClient = useQueryClient()
   const { data: status } = useQuery<SystemStatus>({ queryKey: queryKeys.status, queryFn: getStatus, refetchInterval: 30_000 })
-  const masterMut = useMutation({ mutationFn: (on: boolean) => setMaster(on), onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.status }) })
+  const masterMut = useMutation({
+    mutationFn: (on: boolean) => setMaster(on),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: queryKeys.status }),
+    onError: (e) => toast(e instanceof Error ? e.message : String(e), 'error'),
+  })
   const masterOn = masterSwitchOn(status)
 
   return (

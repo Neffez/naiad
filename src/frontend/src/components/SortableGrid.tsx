@@ -17,7 +17,7 @@ import {
   useSortable,
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
-import type { CSSProperties, ReactNode } from 'react'
+import { type CSSProperties, type ReactNode, useCallback } from 'react'
 
 interface SortableItemProps {
   id: string
@@ -25,7 +25,20 @@ interface SortableItemProps {
 }
 
 function SortableItem({ id, children }: SortableItemProps) {
-  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id })
+  const {
+    attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging,
+  } = useSortable({ id })
+
+  // Registering the wrapper as the activator limits keyboard dragging to the focused
+  // card itself. Without it dnd-kit also swallows Enter/Space on the buttons inside
+  // the card, so start/stop could not be used by keyboard.
+  const setRefs = useCallback(
+    (node: HTMLElement | null) => {
+      setNodeRef(node)
+      setActivatorNodeRef(node)
+    },
+    [setNodeRef, setActivatorNodeRef],
+  )
 
   const style: CSSProperties = {
     transform: CSS.Transform.toString(transform),
@@ -42,7 +55,12 @@ function SortableItem({ id, children }: SortableItemProps) {
   }
 
   return (
-    <div ref={setNodeRef} style={style} {...attributes} {...listeners}>
+    <div
+      ref={setRefs}
+      style={style}
+      {...attributes}
+      {...listeners}
+    >
       {children}
     </div>
   )
