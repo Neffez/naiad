@@ -173,3 +173,23 @@ def test_tomorrow_keeps_live_value_and_separate_peak(minimal_config: AppConfig) 
     assert snap.precipitation_tomorrow_mm_peak == 40.0  # day's peak
     assert snap.precipitation_prob_tomorrow == 30.0
     assert snap.precipitation_prob_tomorrow_peak == 80.0
+
+
+def test_unconfigured_season_sensor_means_no_winter_pause(minimal_config: AppConfig) -> None:
+    """The season sensor is optional. Left empty it must not block every run, and
+    unconfigured sensors are not reported as unavailable."""
+    data = minimal_config.model_dump()
+    data["sensors"] = dict.fromkeys(data["sensors"], "")
+    config = AppConfig.model_validate(data)
+    snap = read_sensor_snapshot(FakeHA({}), config)  # type: ignore[arg-type]
+    assert snap.season_on is True
+    assert snap.wind_on is False
+    assert snap.unavailable == []
+
+
+def test_unreadable_season_sensor_still_blocks(minimal_config: AppConfig) -> None:
+    states = _base_states()
+    states["binary_sensor.jahreszeit"] = "unavailable"
+    snap = read_sensor_snapshot(FakeHA(states), minimal_config)  # type: ignore[arg-type]
+    assert snap.season_on is False
+    assert "binary_sensor.jahreszeit" in snap.unavailable

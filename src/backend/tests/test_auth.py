@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import time
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
@@ -266,3 +267,40 @@ def test_check_password_accepts_2y_bcrypt_prefix() -> None:
 
     hashed = bcrypt.hashpw(b"secret", bcrypt.gensalt(rounds=4)).decode()
     assert _check_password("secret", "$2y$" + hashed[4:])
+
+
+async def test_parallel_logins_cannot_bypass_the_throttle(monkeypatch) -> None:
+    """Attempts are counted before the password check is awaited, so a burst of
+    concurrent requests is limited like a sequential one."""
+    from naiad.api import auth as auth_api
+
+    checks = 0
+
+    def slow_check(provided: str, stored: str) -> bool:
+        nonlocal checks
+        checks += 1
+        time.sleep(0.02)
+        return False
+
+    monkeypatch.setattr(auth_api, "_login_throttle", auth_api.LoginThrottle())
+    monkeypatch.setattr(auth_api, "_check_password", slow_check)
+    config = SimpleNamespace(auth=SimpleNamespace(mode="password", password="x"))
+    request = SimpleNamespace(client=SimpleNamespace(host="10.0.0.9"))
+
+    async def attempt() -> int:
+        try:
+            await auth_api.login(LoginRequest(password="no"), request, config, None)  # type: ignore[arg-type]
+        except HTTPException as e:
+            return e.status_code
+        return 200
+
+    codes = await asyncio.gather(*(attempt() for _ in range(30)))
+    assert checks == 6  # five free attempts plus the one that triggers the lockout
+    assert codes.count(429) == 24
+
+
+def test_login_throttle_survives_a_huge_failure_count() -> None:
+    throttle = LoginThrottle(clock=lambda: 0.0)
+    for _ in range(3000):
+        throttle.record_failure("ip")
+    assert throttle.retry_after("ip") == 900.0

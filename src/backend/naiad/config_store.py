@@ -15,6 +15,7 @@ import json
 import logging
 import os
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +72,7 @@ def save_config_doc(session: Session, config: AppConfig) -> None:
         session.add(ConfigDocument(id=1, data=payload))
     else:
         row.data = payload
+        row.updated_at = datetime.now(UTC)
         session.add(row)
     session.commit()
 

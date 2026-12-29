@@ -26,11 +26,11 @@ components:
 
     TriggerSource:
       type: string
-      enum: [cron, manual, plan, resume, mqtt]
+      enum: [cron, manual, plan, resume, mqtt, external]
 
     AbortReason:
       type: string
-      enum: [rain, wind, watchdog, manual_stop, ha_disconnect, staircase_retrigger_failed, close_failed, start_failed]
+      enum: [rain, wind, watchdog, manual_stop, ha_disconnect, staircase_retrigger_failed, close_failed, start_failed, interrupted]
 
     ValveStateEnum:
       type: string
@@ -1329,7 +1329,7 @@ paths:
         - name: older_than_days
           in: query
           description: When set, only entries older than this many days are deleted; otherwise all history is cleared.
-          schema: { type: integer, minimum: 1 }
+          schema: { type: integer, minimum: 1, maximum: 36500 }
       responses:
         '200':
           content:

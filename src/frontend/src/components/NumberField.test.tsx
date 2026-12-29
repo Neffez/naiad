@@ -33,4 +33,23 @@ describe('NumberField', () => {
     fireEvent.blur(input)
     expect(onChange).toHaveBeenCalledWith(10)
   })
+
+  it('does not report a change when an untouched field loses focus', () => {
+    const onChange = vi.fn()
+    render(<NumberField value={5} onChange={onChange} aria-label="n" />)
+    const input = screen.getByLabelText('n')
+    fireEvent.focus(input)
+    fireEvent.blur(input)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('commits exactly once on Enter', () => {
+    const onChange = vi.fn()
+    render(<NumberField value={5} onChange={onChange} aria-label="n" />)
+    const input = screen.getByLabelText('n')
+    input.focus()
+    fireEvent.change(input, { target: { value: '7' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onChange).toHaveBeenCalledTimes(1)
+  })
 })

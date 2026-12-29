@@ -6,6 +6,7 @@ import { type ConfigDoc, type DecisionEntry, deleteHistory, getConfig, getDecisi
 import { ConfirmActionDialog } from '../components/ConfirmActionDialog'
 import { ButtonGroup } from '../components/config/ButtonGroup'
 import { LoadError } from '../components/LoadError'
+import { toast } from '../components/Toast'
 import { IClock, IPlay } from '../components/icons'
 import { formatWaterCost } from '../lib/cost'
 import { resolveSeqColor } from '../theme/sequenceColors'
@@ -85,6 +86,10 @@ export default function History() {
       qc.invalidateQueries({ queryKey: queryKeys.history })
       setPage(1)
       setConfirm(null)
+    },
+    onError: (e) => {
+      setConfirm(null)
+      toast(e instanceof Error ? e.message : String(e), 'error')
     },
   })
 

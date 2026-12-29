@@ -67,6 +67,8 @@ export function NumberField(props: NumberFieldProps) {
 
   const [local, setLocal] = useState(String(props.value))
   const inputRef = useRef<HTMLInputElement>(null)
+  // Set while Enter blurs the field, so the blur doesn't commit a second time.
+  const skipBlurCommit = useRef(false)
 
   useEffect(() => {
     if (autoFocus) { inputRef.current?.focus(); inputRef.current?.select() }
@@ -104,6 +106,9 @@ export function NumberField(props: NumberFieldProps) {
     }
     const rounded = normalize(n)
     setLocal(String(rounded))
+    // Merely focusing and leaving a field is not a change. Fields that save
+    // immediately would otherwise store an override of an untouched value.
+    if (!props.allowEmpty && rounded === props.value) return
     emit(rounded)
   }
 
@@ -151,14 +156,16 @@ export function NumberField(props: NumberFieldProps) {
           // In allowEmpty mode the parent stores the raw string, so keep it live.
           if (props.allowEmpty) props.onChange(e.target.value)
         }}
-        onBlur={(e) => commit(e.target.value)}
+        onBlur={(e) => { if (!skipBlurCommit.current) commit(e.target.value) }}
         onKeyDown={(e) => {
           if (e.key === 'Enter') {
             // Suppress the form's implicit submit: it would run with the parent's
             // *previous* value, because the commit below only lands on the next render.
             e.preventDefault()
             commit((e.target as HTMLInputElement).value)
+            skipBlurCommit.current = true
             ;(e.target as HTMLInputElement).blur()
+            skipBlurCommit.current = false
           }
           else if (e.key === 'ArrowUp') { e.preventDefault(); bump(1) }
           else if (e.key === 'ArrowDown') { e.preventDefault(); bump(-1) }

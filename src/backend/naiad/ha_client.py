@@ -2,6 +2,8 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
+import time
 from collections.abc import Callable, Coroutine
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -42,6 +44,38 @@ def _entry_timestamp(entry: dict[str, Any]) -> float | None:
     return None
 
 
+def _finite_float(raw: Any) -> float | None:
+    """Numeric value of an HA state, or None for missing / non-numeric / non-finite.
+
+    ``float()`` accepts the strings "nan" and "inf", which some weather sensors
+    report; a single one would poison every maximum, sum and factor derived from it.
+    """
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _positive_deltas(samples: list[tuple[float, str]]) -> list[tuple[float, float]]:
+    """``(timestamp, increase)`` for every rise of a cumulative/daily-reset sensor.
+
+    Non-numeric states ("unavailable" while HA or the sensor restarts) are skipped,
+    so rain that fell during the gap is still counted against the last known reading.
+    A decrease is a counter reset and contributes nothing.
+    """
+    out: list[tuple[float, float]] = []
+    previous: float | None = None
+    for ts, raw in samples:
+        value = _finite_float(raw)
+        if value is None:
+            continue
+        if previous is not None and value > previous:
+            out.append((ts, value - previous))
+        previous = value
+    return out
+
+
 class HAError(Exception):
     def __init__(self, error: dict[str, Any]) -> None:
         super().__init__(error.get("message", str(error)))
@@ -59,6 +93,11 @@ class HAClient:
         # Cached "max value over a period" per entity (e.g. yesterday's max
         # temperature), refreshed out-of-band so synchronous callers can read it.
         self._daily_max_cache: dict[str, float | None] = {}
+        # When a "today" value above/below stops being about today (epoch seconds):
+        # the caches are refreshed hourly, so without an expiry yesterday's peak
+        # would still suppress a run shortly after local midnight.
+        self._daily_max_valid_until: dict[str, float] = {}
+        self._confirmed_peak_valid_until: dict[str, float] = {}
         # Per forecast entity: the peak value it reached while the binary rain sensor
         # was on today (reconstructed from the recorder). Lets synchronous callers
         # (read_sensor_snapshot) confirm today's forecast peak against actual rain.
@@ -198,15 +237,40 @@ class HAClient:
                 self._mark_disconnected()
 
     async def _load_state_cache(self, ws: ClientConnection) -> None:
-        """Best-effort bulk load of all entity states."""
+        """Best-effort bulk load of all entity states.
+
+        Also catches up on what happened while disconnected: entities that no longer
+        exist are evicted, and a state that differs from the last known one is
+        replayed to the state callbacks — otherwise rain that started during an HA
+        outage would never abort a run that kept going. The first load after boot
+        has no previous states and therefore replays nothing.
+        """
+        known_before = set(self._state_cache)
         try:
             states: list[dict[str, Any]] = await self._send_command(
                 ws,
                 {"type": "get_states"},
                 timeout=120.0,
             )
+            changed: list[tuple[str, dict[str, Any]]] = []
             for state in states:
-                self._state_cache[state["entity_id"]] = state
+                entity_id = state["entity_id"]
+                previous = self._state_cache.get(entity_id)
+                if previous is not None:
+                    # An event processed after HA built this list is more recent.
+                    old_ts, new_ts = _entry_timestamp(previous), _entry_timestamp(state)
+                    if old_ts is not None and new_ts is not None and old_ts > new_ts:
+                        continue
+                    if previous.get("state") != state.get("state"):
+                        changed.append((entity_id, state))
+                self._state_cache[entity_id] = state
+            for entity_id in known_before - {state["entity_id"] for state in states}:
+                self._state_cache.pop(entity_id, None)
+            if self._state_callbacks:
+                for entity_id, state in changed:
+                    self._spawn(
+                        self._run_callbacks(entity_id, state), name=f"state-cbs-{entity_id}"
+                    )
             logger.info("State cache loaded (%d entities)", len(self._state_cache))
         except Exception:
             logger.warning(
@@ -360,10 +424,19 @@ class HAClient:
         return state["state"] if state else None
 
     async def fetch_history_max(
-        self, entity_id: str, start: datetime, end: datetime
+        self,
+        entity_id: str,
+        start: datetime,
+        end: datetime,
+        *,
+        include_start_state: bool = True,
     ) -> float | None:
         """Maximum numeric state of ``entity_id`` in ``[start, end)`` from the HA
-        recorder, or None if there's no numeric history in the window."""
+        recorder, or None if there's no numeric history in the window.
+
+        The recorder also returns the state that was already active at ``start``.
+        Pass ``include_start_state=False`` when that value belongs to the previous
+        window (a "today" forecast still showing yesterday at midnight)."""
         if not self._connected.is_set() or self._ws is None:
             raise HAError({"message": "Not connected to Home Assistant"})
         result: dict[str, list[dict[str, Any]]] = await self._send_command(
@@ -373,31 +446,52 @@ class HAClient:
                 "start_time": start.isoformat(),
                 "end_time": end.isoformat(),
                 "entity_ids": [entity_id],
+                "include_start_time_state": include_start_state,
                 "minimal_response": True,
                 "no_attributes": True,
             },
             timeout=30.0,
         )
-        values: list[float] = []
-        for entry in (result or {}).get(entity_id, []):
-            raw = entry.get("s", entry.get("state"))
-            if raw is None:
-                continue
-            try:
-                values.append(float(raw))
-            except (TypeError, ValueError):
-                continue  # ignore "unavailable"/"unknown"/non-numeric states
+        values = [
+            value
+            for entry in (result or {}).get(entity_id, [])
+            # ignores "unavailable"/"unknown"/non-numeric states
+            if (value := _finite_float(entry.get("s", entry.get("state")))) is not None
+        ]
         return max(values) if values else None
 
     def get_cached_daily_max(self, entity_id: str) -> float | None:
-        """Last refreshed max for ``entity_id`` (see ``refresh_daily_max``)."""
+        """Last refreshed max for ``entity_id`` (see ``refresh_daily_max``), or None
+        once it has expired."""
+        if self._expired(self._daily_max_valid_until, entity_id):
+            return None
         return self._daily_max_cache.get(entity_id)
 
-    async def refresh_daily_max(self, entity_id: str, start: datetime, end: datetime) -> None:
+    @staticmethod
+    def _expired(valid_until: dict[str, float], entity_id: str) -> bool:
+        expiry = valid_until.get(entity_id)
+        return expiry is not None and time.time() >= expiry
+
+    async def refresh_daily_max(
+        self,
+        entity_id: str,
+        start: datetime,
+        end: datetime,
+        *,
+        include_start_state: bool = True,
+        valid_until: datetime | None = None,
+    ) -> None:
         """Refresh the cached max for ``entity_id`` over ``[start, end)``. Best-effort:
-        a failed fetch leaves the previous cached value untouched."""
+        a failed fetch leaves the previous cached value untouched. ``valid_until``
+        bounds how long the value may be served (None = until the next refresh)."""
         try:
-            self._daily_max_cache[entity_id] = await self.fetch_history_max(entity_id, start, end)
+            self._daily_max_cache[entity_id] = await self.fetch_history_max(
+                entity_id, start, end, include_start_state=include_start_state
+            )
+            if valid_until is not None:
+                self._daily_max_valid_until[entity_id] = valid_until.timestamp()
+            else:
+                self._daily_max_valid_until.pop(entity_id, None)
             logger.debug(
                 "Refreshed daily max for %s: %s", entity_id, self._daily_max_cache[entity_id]
             )
@@ -414,6 +508,8 @@ class HAClient:
           * ``0.0`` — computed, but it never rained today: today's peak is unconfirmed.
           * ``> 0`` — the highest forecast value that coincided with real rain.
         """
+        if self._expired(self._confirmed_peak_valid_until, entity_id):
+            return None
         return self._rain_confirmed_peak_cache.get(entity_id)
 
     def get_recent_rain_credit(self, entity_id: str) -> float | None:
@@ -444,20 +540,9 @@ class HAClient:
             if current is not None:
                 samples.append((end.timestamp(), str(current)))
             samples.sort(key=lambda s: s[0])
-            if len(samples) < 2:
-                self._recent_rain_credit_cache[entity_id] = 0.0
-                return
 
             credit = 0.0
-            for (_prev_ts, prev_raw), (cur_ts, cur_raw) in zip(samples, samples[1:], strict=False):
-                try:
-                    prev_val = float(prev_raw)
-                    cur_val = float(cur_raw)
-                except (TypeError, ValueError):
-                    continue
-                delta = cur_val - prev_val
-                if delta <= 0:
-                    continue
+            for cur_ts, delta in _positive_deltas(samples):
                 if rain_entity and self._state_at(rain_hist, cur_ts, default="off") != "on":
                     continue
                 age_days = max(0.0, (end.timestamp() - cur_ts) / 86400.0)
@@ -527,13 +612,7 @@ class HAClient:
         count while that binary rain sensor was on.
         """
         rain = [0.0] * len(day_bounds)
-        for (_prev_ts, prev_raw), (cur_ts, cur_raw) in zip(samples, samples[1:], strict=False):
-            try:
-                delta = float(cur_raw) - float(prev_raw)
-            except (TypeError, ValueError):
-                continue
-            if delta <= 0:
-                continue
+        for cur_ts, delta in _positive_deltas(samples):
             if gate_samples is not None and HAClient._state_at(gate_samples, cur_ts, "off") != "on":
                 continue
             idx = day_index(cur_ts, day_bounds)
@@ -548,9 +627,8 @@ class HAClient:
         """Numeric sample values bucketed per day (non-numeric states skipped)."""
         values: list[list[float]] = [[] for _ in day_bounds]
         for ts, raw in samples:
-            try:
-                val = float(raw)
-            except (TypeError, ValueError):
+            val = _finite_float(raw)
+            if val is None:
                 continue
             # Same bucketing rule as the rain series (last window right-closed),
             # so a sample at "now" counts toward today in both.
@@ -730,7 +808,13 @@ class HAClient:
             logger.warning("Could not refresh zonal ET₀ balance", exc_info=True)
 
     async def refresh_rain_confirmed_peak(
-        self, forecast_entities: list[str], rain_entity: str, start: datetime, end: datetime
+        self,
+        forecast_entities: list[str],
+        rain_entity: str,
+        start: datetime,
+        end: datetime,
+        *,
+        valid_until: datetime | None = None,
     ) -> None:
         """Recompute each forecast entity's rain-confirmed peak over ``[start, end)``.
 
@@ -749,6 +833,10 @@ class HAClient:
                 forecast_hist = await self.fetch_history(entity_id, start, end)
                 peak = self._max_forecast_during_rain(forecast_hist, rain_hist)
                 self._rain_confirmed_peak_cache[entity_id] = peak
+                if valid_until is not None:
+                    self._confirmed_peak_valid_until[entity_id] = valid_until.timestamp()
+                else:
+                    self._confirmed_peak_valid_until.pop(entity_id, None)
                 logger.debug("Refreshed rain-confirmed peak for %s: %s", entity_id, peak)
         except Exception:
             logger.warning(
@@ -778,10 +866,7 @@ class HAClient:
         confirmed: float | None = None
         for _ts, kind, raw in events:
             if kind == "f":
-                try:
-                    cur_forecast = float(raw)
-                except (TypeError, ValueError):
-                    cur_forecast = None  # "unavailable"/"unknown" breaks the value
+                cur_forecast = _finite_float(raw)  # "unavailable"/"unknown" → None
             else:
                 rain_on = raw == "on"
             # State is piecewise-constant, so evaluating after each change visits every

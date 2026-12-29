@@ -200,8 +200,8 @@ environment only (see [`.env.example`](.env.example)).
   online brute force.
 - **`forward_header`** — trust an authenticated user asserted by a reverse proxy
   via a header (e.g. Authelia/Authentik). **Set `trusted_proxies` to your proxy
-  IP(s)**: with it empty the header is trusted from any client, which is unsafe
-  on a directly reachable port (Naiad logs a startup warning in that case).
+  IP(s)**: with it empty the header is not trusted from anyone, so every
+  direct-port request is rejected (Naiad logs a startup warning in that case).
 - **`none`** — no auth; only safe behind HA ingress or a trusted proxy.
 
 HA app **ingress** trust is additive on top of any mode: requests proxied by
@@ -214,7 +214,8 @@ Each sequence registers 1-5 cron triggers per scheduled time. When a run fires
 (cron, manual, or a one-off plan), Naiad:
 
 1. **Gates the run.** It is skipped when the sequence is disabled, paused, the
-   global master switch is off, the season sensor is off, or (for
+   global master switch is off, the season sensor is off (the sensor is
+   optional — without one there is no winter pause), or (for
    `wind_blocks` sequences) the wind alarm is on. The global master switch and
    per-sequence pause only block *new* runs — they don't stop one already in
    progress.
@@ -241,8 +242,9 @@ Two independent safety mechanisms bound a run:
   reduces the duration).
 
 **Pause / resume.** A paused run persists a resume snapshot (which zone, how much
-time was left) and can be resumed later; starting a different sequence discards a
-lingering snapshot.
+time was left, and the per-zone duration if one was chosen at the start) and can be
+resumed later. Snapshots are kept per sequence; rain or stopping the sequence
+discards them, and the sequence's next start continues from its snapshot.
 
 **Crash recovery.** In-flight runs persist an `ActiveRun` record. When Home
 Assistant first becomes reachable after a restart, Naiad either resumes the

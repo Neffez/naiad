@@ -285,7 +285,8 @@ export function ReminderTime({ value, onChange }: { value: string; onChange: (cr
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
       <input type="time" style={{ ...inputStyle, width: 120, fontVariantNumeric: 'tabular-nums' }}
-        value={time ?? '21:00'} aria-label={t('config.notifyReminderTime')} onChange={(e) => onChange(timeToDailyCron(e.target.value))} />
+        value={time ?? '21:00'} aria-label={t('config.notifyReminderTime')} // A cleared time input reports '' — keep the last valid time.
+        onChange={(e) => { if (e.target.value) onChange(timeToDailyCron(e.target.value)) }} />
       <button className="n-btn" style={{ height: 32, padding: '0 10px', fontSize: 12 }}
         onClick={() => setAdvanced(true)}>{t('schedule.advanced')}</button>
     </div>

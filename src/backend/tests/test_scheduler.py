@@ -344,7 +344,13 @@ class _ConfirmRecordingHA:
         self.calls: list[tuple[list[str], str]] = []
 
     async def refresh_rain_confirmed_peak(
-        self, forecast_entities: list[str], rain_entity: str, start: datetime, end: datetime
+        self,
+        forecast_entities: list[str],
+        rain_entity: str,
+        start: datetime,
+        end: datetime,
+        *,
+        valid_until: datetime | None = None,
     ) -> None:
         assert start <= end
         self.calls.append((forecast_entities, rain_entity))
@@ -725,13 +731,31 @@ class _RefreshRecordingHA:
         self.refreshed: list[str] = []
         self.confirmed_peak_calls: list[tuple[list[str], str]] = []
 
-    async def refresh_daily_max(self, entity_id: str, start: datetime, end: datetime) -> None:
+    async def refresh_daily_max(
+        self,
+        entity_id: str,
+        start: datetime,
+        end: datetime,
+        *,
+        include_start_state: bool = True,
+        valid_until: datetime | None = None,
+    ) -> None:
         # The window must cover today (local midnight up to now), not yesterday.
         assert start <= end
+        # Yesterday's carried-over forecast must not count, and today's peak expires
+        # at the coming local midnight.
+        assert include_start_state is False
+        assert valid_until is not None and valid_until > end
         self.refreshed.append(entity_id)
 
     async def refresh_rain_confirmed_peak(
-        self, forecast_entities: list[str], rain_entity: str, start: datetime, end: datetime
+        self,
+        forecast_entities: list[str],
+        rain_entity: str,
+        start: datetime,
+        end: datetime,
+        *,
+        valid_until: datetime | None = None,
     ) -> None:
         assert start <= end
         self.confirmed_peak_calls.append((forecast_entities, rain_entity))
@@ -1066,3 +1090,51 @@ async def test_plan_conflict_is_notified_only_once(
     await _plan_tick(runner, FakeHA(), minimal_config, sf)
     assert plan_id not in scheduler_mod._conflict_notified
     await runner.stop("seq_1")
+
+
+async def test_wind_clearing_during_the_abort_does_not_leave_the_valve_open(
+    minimal_config: AppConfig, engine
+) -> None:
+    from naiad.domain.models import RunHistory
+    from naiad.scheduler import WindAbortMonitor
+
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    class SlowOffDriver(FakeDriver):
+        closed = False
+
+        async def turn_off(self, zone: Any) -> None:
+            closing.set()
+            await release.wait()
+            self.closed = True
+
+    config = _wind_config(minimal_config, basis_min=5, abort_after_min=0.0005)
+    driver = SlowOffDriver()
+    runner = SequenceRunner(config, driver, lambda: Session(engine))
+    ha = FakeHA()
+    ha._states["binary_sensor.windalarm"] = "on"
+    monitor = WindAbortMonitor(runner, config, ha)  # type: ignore[arg-type]
+    await runner.start("seq_wind")
+    await asyncio.sleep(0)
+    await monitor.on_wind_state(True)
+    await asyncio.wait_for(closing.wait(), timeout=2.0)
+    await monitor.on_wind_state(False)  # the alarm clears while the valve is closing
+    release.set()
+    await asyncio.sleep(0.05)
+
+    assert driver.closed
+    assert runner.running_run_ids() == []
+    with Session(engine) as session:
+        assert session.exec(select(RunHistory)).one().abort_reason == "wind"
+
+
+def test_late_cron_fire_still_consumes_its_skip(engine) -> None:
+    """A run started within its misfire grace is still the skipped occurrence."""
+    sf = lambda: Session(engine)  # noqa: E731
+    now = datetime(2026, 6, 1, 6, 4, tzinfo=UTC)
+    with sf() as session:
+        session.add(SkippedRun(sequence_id="seq_1", scheduled_at=datetime(2026, 6, 1, 6, 0)))
+        session.add(SkippedRun(sequence_id="seq_1", scheduled_at=datetime(2026, 6, 1, 6, 30)))
+        session.commit()
+    assert _consume_skip(sf, "seq_1", now) is True
+    assert _consume_skip(sf, "seq_1", now) is False  # 06:30 is a different occurrence

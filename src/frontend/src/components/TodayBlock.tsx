@@ -35,6 +35,11 @@ function formatClock(isoDate: string, lng: string): string {
   return new Date(isoDate).toLocaleString(lng, { hour: '2-digit', minute: '2-digit' })
 }
 
+/** A one-off plan can coincide with a scheduled run of the same sequence. */
+function runKey(run: NextRun): string {
+  return `${run.plan_id ?? 'cron'}-${run.sequence_id}-${run.scheduled_at}`
+}
+
 /** Group consecutive runs by their local calendar day, preserving order. */
 function groupByDay(runs: NextRun[]): { day: string; runs: NextRun[] }[] {
   const groups: { day: string; runs: NextRun[] }[] = []
@@ -305,7 +310,7 @@ export function TodayBlock({ sys, dense = false }: TodayBlockProps) {
               </span>
               {group.runs.map((run) => (
                 <RunRow
-                  key={`${run.sequence_id}-${run.scheduled_at}`}
+                  key={runKey(run)}
                   run={run}
                   hero={run === runs[0]}
                   t={t}
@@ -415,7 +420,7 @@ function DenseTodayBlock({
               </span>
               {group.runs.map((run) => (
                 <div
-                  key={`${run.sequence_id}-${run.scheduled_at}`}
+                  key={runKey(run)}
                   style={{
                     display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8,
                     padding: '8px 10px', borderRadius: 8,

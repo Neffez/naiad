@@ -81,6 +81,9 @@ def _run_label(config: AppConfig, run_id: str | None) -> str:
 # fires on the minute, so a 2-minute window comfortably absorbs scheduler jitter.
 _SKIP_MATCH_TOLERANCE_S = 120.0
 
+# A cron job may start this late (e.g. the host was suspended) and still run.
+_CRON_MISFIRE_GRACE_S = 300
+
 
 def _consume_skip(session_factory: SessionFactory, sequence_id: str, now: datetime) -> bool:
     """Return True if this run was marked to be skipped once (and consume it).
@@ -95,8 +98,10 @@ def _consume_skip(session_factory: SessionFactory, sequence_id: str, now: dateti
         hit = False
         changed = False
         for row in rows:
-            delta = abs((row.scheduled_at - now_naive).total_seconds())
-            if delta <= _SKIP_MATCH_TOLERANCE_S:
+            # Positive = the job fires after its scheduled time. A late (misfired) run
+            # is still the occurrence the user skipped, so allow the full grace time.
+            late_s = (now_naive - row.scheduled_at).total_seconds()
+            if -_SKIP_MATCH_TOLERANCE_S <= late_s <= _CRON_MISFIRE_GRACE_S + 60:
                 session.delete(row)
                 hit = True
                 changed = True
@@ -388,6 +393,7 @@ async def refresh_rain_forecast_max(
     now = datetime.now(tz)
     start = datetime.combine(now.date(), time.min, tzinfo=tz)
     start_utc, now_utc = start.astimezone(UTC), now.astimezone(UTC)
+    midnight = _next_local_midnight(now)
     for entity_id in (
         config.sensors.precipitation_today,
         config.sensors.precipitation_tomorrow,
@@ -395,11 +401,22 @@ async def refresh_rain_forecast_max(
         config.sensors.precipitation_prob_tomorrow,
     ):
         if entity_id:
-            await ha.refresh_daily_max(entity_id, start_utc, now_utc)
+            # At local midnight the sensor still shows yesterday's value until the
+            # weather integration updates it; counting that carried-over state would
+            # let yesterday's rain suppress the whole new day.
+            await ha.refresh_daily_max(
+                entity_id, start_utc, now_utc, include_start_state=False, valid_until=midnight
+            )
     await refresh_rain_confirmed_peak(config, ha)
     await refresh_recent_rain_credit(config, ha, session_factory)
     await refresh_et0_balance(config, ha, session_factory)
     await refresh_et0_zonal_balance(config, ha, session_factory)
+
+
+def _next_local_midnight(now_local: datetime) -> datetime:
+    """The end of ``now_local``'s calendar day, as an aware UTC datetime."""
+    end = datetime.combine(now_local.date() + timedelta(days=1), time.min, tzinfo=now_local.tzinfo)
+    return end.astimezone(UTC)
 
 
 async def refresh_recent_rain_credit(
@@ -614,6 +631,7 @@ async def refresh_rain_confirmed_peak(config: AppConfig, ha: HAClient) -> None:
         config.sensors.rain,
         start.astimezone(UTC),
         now.astimezone(UTC),
+        valid_until=_next_local_midnight(now),
     )
 
 
@@ -1067,6 +1085,8 @@ class WindAbortMonitor:
         self._config = config
         self._ha = ha
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        # Tasks past their threshold: the abort is decided and no longer cancellable.
+        self._aborting: set[asyncio.Task[None]] = set()
 
     async def on_wind_state(self, is_on: bool) -> None:
         if not is_on:
@@ -1113,6 +1133,12 @@ class WindAbortMonitor:
             return
         if run_id not in self._runner.running_run_ids():
             return
+        # From here on the wind clearing must not cancel this task: the run is being
+        # stopped, and its valve close and notification have to go through.
+        task = self._tasks.pop(run_id, None)
+        if task is not None:
+            self._aborting.add(task)
+            task.add_done_callback(self._aborting.discard)
         label = _run_label(self._config, run_id)
         logger.info("Sustained wind alarm — aborting '%s'", run_id)
         try:
@@ -1312,7 +1338,7 @@ def _register_sequence_jobs(
                 args=[seq_id, runner, ha, config, session_factory],
                 id=f"cron-{seq_id}#{idx}",
                 name=f"Cron: {seq_cfg.label}",
-                misfire_grace_time=300,
+                misfire_grace_time=_CRON_MISFIRE_GRACE_S,
                 replace_existing=True,
             )
             logger.info("Cron job registered: '%s' (%s)", seq_id, cron)

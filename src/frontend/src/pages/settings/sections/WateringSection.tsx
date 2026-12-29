@@ -20,6 +20,7 @@ export default function WateringSection() {
   function onSaved() {
     qc.invalidateQueries({ queryKey: queryKeys.settings })
     qc.invalidateQueries({ queryKey: queryKeys.sequences })
+    qc.invalidateQueries({ queryKey: queryKeys.status })
     setSaved(true)
     setTimeout(() => setSaved(false), 2000)
   }

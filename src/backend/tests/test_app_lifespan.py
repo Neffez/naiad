@@ -62,4 +62,5 @@ async def test_app_lifespan_starts_and_stops(isolated_app: Any, tmp_path: Any) -
         # The DB lives in the patched temp dir, not the real /data volume — proves
         # the hermetic patch took effect (a regression would hit an unwritable /data
         # in CI exactly as it did before).
-        assert str(tmp_path) in str(database.get_engine().url)
+        # Compare the decoded path: str(url) percent-encodes it on Windows.
+        assert str(tmp_path) in (database.get_engine().url.database or "")

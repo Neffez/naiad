@@ -705,3 +705,95 @@ def test_daily_numeric_counts_sample_at_window_end_toward_today() -> None:
     bounds = [(0.0, 10.0), (10.0, 20.0)]
     values = HAClient._daily_numeric([(5.0, "1"), (10.0, "2"), (20.0, "3")], bounds)
     assert values == [[1.0], [2.0, 3.0]]
+
+
+# ── Sensor gaps, non-finite states, day rollover, reconnect catch-up ───────────
+
+
+def _history_client(entries: list[dict[str, Any]], sent: list[dict[str, Any]]) -> HAClient:
+    client = HAClient(url="ws://localhost:8123/api/websocket", token="t")
+    client._connected.set()
+    client._ws = object()  # type: ignore[assignment]
+
+    async def fake_send(ws: Any, msg: dict[str, Any], timeout: float = 10.0) -> Any:
+        sent.append(msg)
+        return {msg["entity_ids"][0]: entries}
+
+    client._send_command = fake_send  # type: ignore[assignment]
+    return client
+
+
+def test_rain_during_a_sensor_outage_is_not_lost() -> None:
+    samples = [(1.0, "5"), (2.0, "unavailable"), (3.0, "8"), (4.0, "0"), (5.0, "2")]
+    assert HAClient._daily_rain_mm(samples, [(0.0, 10.0)], None) == [5.0]  # 3 + 2 after reset
+
+
+def test_non_finite_states_are_ignored_in_history_maths() -> None:
+    from datetime import UTC, datetime
+
+    entries = [{"s": s, "lu": float(i)} for i, s in enumerate(["1", "nan", "inf", "4"], 1)]
+    client = _history_client(entries, [])
+    start, end = datetime.fromtimestamp(0, UTC), datetime.fromtimestamp(10, UTC)
+    assert asyncio.run(client.fetch_history_max("sensor.x", start, end)) == 4.0
+    asyncio.run(client.refresh_recent_rain_credit("sensor.x", start, end, 1.0))
+    assert client.get_recent_rain_credit("sensor.x") == 3.0
+
+
+def test_daily_max_expires_and_can_exclude_the_carried_over_state() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    sent: list[dict[str, Any]] = []
+    client = _history_client([{"s": "35", "lu": 1.0}], sent)
+    now = datetime.now(UTC)
+
+    async def refresh(valid_until: datetime | None) -> None:
+        await client.refresh_daily_max(
+            "sensor.x", now, now, include_start_state=False, valid_until=valid_until
+        )
+
+    asyncio.run(refresh(now + timedelta(hours=1)))
+    assert sent[-1]["include_start_time_state"] is False
+    assert client.get_cached_daily_max("sensor.x") == 35.0
+    asyncio.run(refresh(now - timedelta(seconds=1)))  # local midnight has passed
+    assert client.get_cached_daily_max("sensor.x") is None
+    asyncio.run(refresh(None))
+    assert client.get_cached_daily_max("sensor.x") == 35.0
+
+
+def _state(entity_id: str, state: str, second: int) -> dict[str, Any]:
+    return {
+        "entity_id": entity_id,
+        "state": state,
+        "last_updated": f"2026-06-01T06:00:{second:02d}+00:00",
+    }
+
+
+async def test_reconnect_replays_changes_and_evicts_removed_entities() -> None:
+    """Rain that started while HA was unreachable must still reach the listeners."""
+    client = HAClient(url="ws://localhost:8123/api/websocket", token="t")
+    seen: list[tuple[str, str]] = []
+
+    async def cb(entity_id: str, state: dict[str, Any]) -> None:
+        seen.append((entity_id, state["state"]))
+
+    client.subscribe_state_changes(cb)
+    states = [_state("binary_sensor.rain", "off", 1), _state("sensor.gone", "1", 1)]
+
+    async def fake_send(ws: Any, msg: dict[str, Any], timeout: float = 10.0) -> Any:
+        return states
+
+    client._send_command = fake_send  # type: ignore[assignment]
+    await client._load_state_cache(object())  # type: ignore[arg-type]
+    await asyncio.sleep(0.01)
+    assert seen == []  # first load after boot: nothing to catch up on
+
+    states = [_state("binary_sensor.rain", "on", 5)]
+    await client._load_state_cache(object())  # type: ignore[arg-type]
+    await asyncio.sleep(0.01)
+    assert seen == [("binary_sensor.rain", "on")]
+    assert client.get_state("sensor.gone") is None
+
+    # A bulk result older than an already processed event must not win.
+    states = [_state("binary_sensor.rain", "off", 2)]
+    await client._load_state_cache(object())  # type: ignore[arg-type]
+    assert client.get_state_value("binary_sensor.rain") == "on"

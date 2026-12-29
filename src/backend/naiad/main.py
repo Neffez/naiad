@@ -12,11 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request, Response
-from fastapi.staticfiles import StaticFiles
 from sqlmodel import Session
-from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.types import Scope
 
 from naiad import __version__
 from naiad.config import is_addon_context, resolve_ha_connection
@@ -27,11 +24,13 @@ from naiad.domain.tracking import LiterTracker
 from naiad.drivers.ha_driver import HAEntityDriver
 from naiad.ha_client import HAClient
 from naiad.scheduler import (
+    refresh_et0_zonal_balance,
     refresh_fallback_temp_max,
     refresh_rain_forecast_max,
     run_sequence_job,
     setup_scheduler,
 )
+from naiad.spa import SPAStaticFiles
 from naiad.stats_publisher import StatsPublisher
 
 # ── Logging ───────────────────────────────────────────────────────────────────
@@ -165,8 +164,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # disabled unless configured). Runner and tracker both write run history, so
     # both refresh the published totals once a run is recorded.
     stats_publisher = StatsPublisher(config, _session_factory, ha=ha)
-    runner.on_run_recorded = stats_publisher.on_run_recorded
-    _tracker.on_run_recorded = stats_publisher.on_run_recorded
+    balance_refresh_tasks: set[asyncio.Task[None]] = set()
+
+    async def _on_run_recorded() -> None:
+        await stats_publisher.on_run_recorded()
+        # et0_zonal derives the next runtime from the zone's balance. Without an
+        # immediate recompute a second run within the hour would see the pre-watering
+        # deficit and apply the same water again. In the background: this hook is
+        # awaited between two zones. A no-op outside the et0_zonal mode.
+        task = asyncio.create_task(
+            refresh_et0_zonal_balance(config, ha, _session_factory), name="zonal-balance-refresh"
+        )
+        balance_refresh_tasks.add(task)
+        task.add_done_callback(balance_refresh_tasks.discard)
+
+    runner.on_run_recorded = _on_run_recorded
+    _tracker.on_run_recorded = _on_run_recorded
 
     scheduler = setup_scheduler(
         config,
@@ -342,9 +355,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     yield
 
     scheduler.shutdown(wait=False)
-    for task in start_notification_tasks:
+    background = [*start_notification_tasks, *balance_refresh_tasks]
+    for task in background:
         task.cancel()
-    await asyncio.gather(*start_notification_tasks, return_exceptions=True)
+    await asyncio.gather(*background, return_exceptions=True)
     await stats_publisher.stop()
     await ha.stop()
     logger.info("Naiad stopped")
@@ -394,18 +408,4 @@ app.include_router(_ws.router, prefix="/api")
 # Serve built frontend (present in Docker image, absent in dev)
 _static = Path(__file__).parent.parent / "static"
 if _static.is_dir():
-
-    class _SPAStaticFiles(StaticFiles):
-        async def get_response(self, path: str, scope: Scope) -> Response:
-            try:
-                return await super().get_response(path, scope)
-            except StarletteHTTPException as exc:
-                # Unknown client-side routes fall back to the SPA shell, but an
-                # unknown API path must stay a real 404 — otherwise API clients
-                # (and typos in fetch calls) get index.html with a 200.
-                is_api = path == "api" or path.startswith("api/")
-                if exc.status_code == 404 and not is_api:
-                    return await super().get_response("index.html", scope)
-                raise
-
-    app.mount("/", _SPAStaticFiles(directory=str(_static), html=True), name="static")
+    app.mount("/", SPAStaticFiles(directory=str(_static), html=True), name="static")

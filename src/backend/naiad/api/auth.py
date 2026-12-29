@@ -87,7 +87,8 @@ class LoginThrottle:
         s.failures += 1
         if s.failures > self._free:
             # 1st lockout = base, then double each further failure, capped.
-            steps = s.failures - self._free - 1
+            # (exponent bounded so a long burst cannot overflow the float).
+            steps = min(s.failures - self._free - 1, 16)
             s.locked_until = now + min(self._max, self._base * (2**steps))
         self._prune(now)
 
@@ -164,8 +165,11 @@ async def login(
 
     # bcrypt is deliberately slow (~0.25 s) and CPU-bound: run it off the event
     # loop so a login attempt never delays valve timers or other requests.
+    # The attempt is counted *before* that await and cleared on success: otherwise a
+    # burst of parallel requests would all pass the lockout check above before the
+    # first failure is recorded.
+    _login_throttle.record_failure(client_ip)
     if not await asyncio.to_thread(_check_password, body.password, config.auth.password):
-        _login_throttle.record_failure(client_ip)
         raise HTTPException(401, "Invalid password")
 
     _login_throttle.record_success(client_ip)
